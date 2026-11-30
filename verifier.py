@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import time
@@ -13,13 +14,30 @@ from sklearn.metrics.pairwise import cosine_similarity
 load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+# --- Configuration Constants (no magic numbers buried in functions) ---
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+DEFAULT_CHUNK_SIZE = 900
+DEFAULT_CHUNK_OVERLAP = 150
+DEFAULT_TOP_K = 3
+LENGTH_MISMATCH_RATIO = 2.0
+REQUEST_TIMEOUT_SEC = 60
+
+SYSTEM_INSTRUCTION = (
+    "You are an academic MCQ Grounding & Distractor Verification Agent. "
+    "Evaluate every question and option strictly against the provided textbook passages. "
+    "Never invent facts outside the source text, cite exact verbatim quotes when grounded, "
+    "and return ONLY valid JSON matching the requested schema."
+)
 
 
-def extract_pdf_chunks(pdf_source, chunk_size: int = 900, overlap: int = 150):
-    """Extract overlapping text chunks with exact page numbers from a PDF."""
+def extract_pdf_chunks(
+    pdf_bytes: bytes,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> list[dict]:
+    """Extract overlapping text chunks with exact page numbers from raw PDF bytes."""
     chunks = []
-    with pdfplumber.open(pdf_source) as pdf:
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page_idx, page in enumerate(pdf.pages, start=1):
             text = (page.extract_text() or "").strip()
             if not text:
@@ -30,12 +48,14 @@ def extract_pdf_chunks(pdf_source, chunk_size: int = 900, overlap: int = 150):
                 chunk_text = text[start:end].strip()
                 if chunk_text:
                     chunks.append({"page": page_idx, "text": chunk_text})
-                start += chunk_size - overlap
+                start += max(chunk_size - overlap, 1)
     return chunks
 
 
-def retrieve_top_chunks(query: str, chunks: list[dict], top_k: int = 3):
-    """Find the top matching textbook passages using TF-IDF cosine similarity."""
+def retrieve_top_chunks(
+    query: str, chunks: list[dict], top_k: int = DEFAULT_TOP_K
+) -> list[dict]:
+    """Rank textbook passages by TF-IDF cosine similarity and return the top-K matches."""
     if not chunks:
         return []
     corpus = [c["text"] for c in chunks]
@@ -49,19 +69,19 @@ def retrieve_top_chunks(query: str, chunks: list[dict], top_k: int = 3):
     ]
 
 
-def analyze_length_parity(correct_answer: str, distractors: list[str]):
-    """Flag obvious length giveaways between the correct answer and distractors."""
+def analyze_length_parity(correct_answer: str, distractors: list[str]) -> list[bool]:
+    """Flag distractors whose word count differs from the correct answer by >= threshold."""
     ans_len = max(len(correct_answer.split()), 1)
     flags = []
     for d in distractors:
         d_len = max(len(d.split()), 1)
         ratio = max(ans_len / d_len, d_len / ans_len)
-        flags.append(ratio >= 2.0)
+        flags.append(ratio >= LENGTH_MISMATCH_RATIO)
     return flags
 
 
-def compute_lexical_similarity(correct_answer: str, distractors: list[str]):
-    """Compute TF-IDF cosine similarity between correct answer and each distractor."""
+def compute_lexical_similarity(correct_answer: str, distractors: list[str]) -> list[float]:
+    """Compute character n-gram TF-IDF similarity (%) between the answer and each distractor."""
     if not distractors:
         return []
     try:
@@ -73,58 +93,17 @@ def compute_lexical_similarity(correct_answer: str, distractors: list[str]):
         return [0.0 for _ in distractors]
 
 
-def _call_gemini_json(prompt: str) -> dict:
-    """Call Gemini with SSL fallback, retries, and model fallback on transient 503/429 errors."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    gen_config = types.GenerateContentConfig(response_mime_type="application/json")
-    last_error = None
-
-    for model_id in MODELS:
-        for attempt in range(3):
-            try:
-                try:
-                    client = genai.Client(api_key=api_key)
-                    response = client.models.generate_content(
-                        model=model_id,
-                        contents=prompt,
-                        config=gen_config,
-                    )
-                    return json.loads(response.text)
-                except Exception as sdk_err:
-                    # Fallback to direct REST if campus Wi-Fi blocks httpx SSL
-                    if "certificate" in str(sdk_err).lower() or "ssl" in str(sdk_err).lower():
-                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
-                        payload = {
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"responseMimeType": "application/json"},
-                        }
-                        r = requests.post(url, json=payload, verify=False, timeout=60)
-                        r.raise_for_status()
-                        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        return json.loads(raw_text)
-                    raise sdk_err
-            except Exception as err:
-                last_error = err
-                time.sleep(1.5 * (attempt + 1))
-
-    raise RuntimeError(f"Gemini API failed after retries: {last_error}")
-
-
-def verify_mcq(question: str, correct_answer: str, distractors: list[str], chunks: list[dict]):
-    """Run retrieval + Gemini grounding & distractor critique."""
-    query = f"{question} {correct_answer}"
-    top_chunks = retrieve_top_chunks(query, chunks, top_k=3)
+def build_user_prompt(
+    question: str,
+    correct_answer: str,
+    distractors: list[str],
+    top_chunks: list[dict],
+) -> str:
+    """Build the dynamic user-level prompt containing retrieved passages and MCQ inputs."""
     context_block = "\n\n".join(
         [f"[Page {c['page']}]\n{c['text']}" for c in top_chunks]
     )
-
-    length_flags = analyze_length_parity(correct_answer, distractors)
-    lex_sims = compute_lexical_similarity(correct_answer, distractors)
-
-    prompt = f"""
-You are an academic MCQ Grounding & Distractor Verification Agent.
-Analyze the MCQ strictly against the retrieved textbook passages below.
-
+    return f"""
 TEXTBOOK PASSAGES:
 {context_block}
 
@@ -133,7 +112,7 @@ Question: {question}
 Correct Answer: {correct_answer}
 Distractors: {json.dumps(distractors)}
 
-Return ONLY valid JSON with this exact schema:
+Return JSON with this exact schema:
 {{
   "is_grounded": true or false,
   "grounding_confidence": integer 0-100,
@@ -152,7 +131,70 @@ Return ONLY valid JSON with this exact schema:
 }}
 """
 
-    result = _call_gemini_json(prompt)
+
+def _call_gemini_json(
+    user_prompt: str, system_instruction: str = SYSTEM_INSTRUCTION
+) -> dict:
+    """Send system + user instructions to Gemini with SSL and transient-error fallbacks."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing. Add it to your .env file.")
+
+    gen_config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
+    )
+    last_error = None
+
+    for model_id in FALLBACK_MODELS:
+        for attempt in range(3):
+            try:
+                try:
+                    client = genai.Client(api_key=api_key)
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=user_prompt,
+                        config=gen_config,
+                    )
+                    return json.loads(response.text)
+                except Exception as sdk_err:
+                    err_text = str(sdk_err).lower()
+                    if "certificate" in err_text or "ssl" in err_text:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
+                        payload = {
+                            "systemInstruction": {"parts": [{"text": system_instruction}]},
+                            "contents": [{"parts": [{"text": user_prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json"},
+                        }
+                        r = requests.post(
+                            url, json=payload, verify=False, timeout=REQUEST_TIMEOUT_SEC
+                        )
+                        r.raise_for_status()
+                        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        return json.loads(raw_text)
+                    raise sdk_err
+            except Exception as err:
+                last_error = err
+                time.sleep(1.5 * (attempt + 1))
+
+    raise RuntimeError(f"Gemini API failed after retries: {last_error}")
+
+
+def verify_mcq(
+    question: str,
+    correct_answer: str,
+    distractors: list[str],
+    chunks: list[dict],
+    top_k: int = DEFAULT_TOP_K,
+) -> dict:
+    """Retrieve matching passages and run Grounding + Distractor Critic verification."""
+    query = f"{question} {correct_answer}"
+    top_chunks = retrieve_top_chunks(query, chunks, top_k=top_k)
+    length_flags = analyze_length_parity(correct_answer, distractors)
+    lex_sims = compute_lexical_similarity(correct_answer, distractors)
+
+    user_prompt = build_user_prompt(question, correct_answer, distractors, top_chunks)
+    result = _call_gemini_json(user_prompt)
 
     for idx, item in enumerate(result.get("distractors", [])):
         if idx < len(length_flags):

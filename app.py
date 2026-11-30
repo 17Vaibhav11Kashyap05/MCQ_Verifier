@@ -1,7 +1,14 @@
 import json
 import os
+import pandas as pd
 import streamlit as st
-from verifier import extract_pdf_chunks, verify_mcq
+from verifier import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_TOP_K,
+    extract_pdf_chunks,
+    verify_mcq,
+)
 
 SAMPLE_PDF_PATH = os.path.join("samples", "DSA_90_MCQs_Cpp_Logical.pdf")
 SAMPLE_JSON_PATH = os.path.join("samples", "sample_mcqs.json")
@@ -11,9 +18,16 @@ st.title("Source-Grounded MCQ & Distractor Verifier")
 st.caption("Verify factual grounding against textbook PDFs and audit distractor plausibility.")
 
 
-def load_sample_mcqs():
-    if os.path.exists(SAMPLE_JSON_PATH):
-        with open(SAMPLE_JSON_PATH, "r", encoding="utf-8") as f:
+@st.cache_data(show_spinner=False)
+def get_cached_chunks(pdf_bytes: bytes, chunk_size: int, overlap: int) -> list[dict]:
+    """Cache PDF parsing across runs so repeated verifications are instant."""
+    return extract_pdf_chunks(pdf_bytes, chunk_size=chunk_size, overlap=overlap)
+
+
+@st.cache_data(show_spinner=False)
+def load_sample_mcqs(path: str) -> list[dict]:
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     return []
 
@@ -26,15 +40,25 @@ with st.sidebar:
         value=uploaded_pdf is None and os.path.exists(SAMPLE_PDF_PATH),
     )
 
-    active_pdf = uploaded_pdf if uploaded_pdf is not None else (SAMPLE_PDF_PATH if use_sample_pdf else None)
-    if active_pdf is None:
+    pdf_bytes = None
+    if uploaded_pdf is not None:
+        pdf_bytes = uploaded_pdf.getvalue()
+        st.success(f"Loaded: `{uploaded_pdf.name}`")
+    elif use_sample_pdf and os.path.exists(SAMPLE_PDF_PATH):
+        with open(SAMPLE_PDF_PATH, "rb") as f:
+            pdf_bytes = f.read()
+        st.success(f"Loaded: `{os.path.basename(SAMPLE_PDF_PATH)}`")
+    else:
         st.warning("Upload a PDF or enable the sample DSA PDF.")
-    elif isinstance(active_pdf, str):
-        st.success(f"Loaded: `{os.path.basename(active_pdf)}`")
+
+    with st.expander("Pipeline Settings", expanded=False):
+        chunk_size = st.slider("Chunk Size (chars)", 400, 1500, DEFAULT_CHUNK_SIZE, 100)
+        chunk_overlap = st.slider("Chunk Overlap (chars)", 50, 300, DEFAULT_CHUNK_OVERLAP, 50)
+        top_k = st.slider("Top-K Retrieved Passages", 1, 5, DEFAULT_TOP_K, 1)
 
     st.divider()
     st.subheader("Quick Demo Presets")
-    sample_list = load_sample_mcqs()
+    sample_list = load_sample_mcqs(SAMPLE_JSON_PATH)
     if sample_list:
         if st.button("Load Grounded DSA MCQ"):
             st.session_state["q"] = sample_list[0]["question"]
@@ -93,26 +117,26 @@ with tab1:
         st.header("3. Verification Report")
         if verify_btn:
             distractors = [d.strip() for d in [d1, d2, d3] if d.strip()]
-            if not active_pdf:
+            if pdf_bytes is None:
                 st.error("Please upload a PDF or enable the sample PDF in the sidebar.")
             elif not question.strip() or not correct_answer.strip() or not distractors:
                 st.warning("Please fill in the question, correct answer, and at least one distractor.")
             else:
-                with st.spinner("Extracting PDF & running verification agents..."):
-                    chunks = extract_pdf_chunks(active_pdf)
-                    result = verify_mcq(question, correct_answer, distractors, chunks)
+                with st.spinner("Extracting PDF (cached) & running verification agents..."):
+                    chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
+                    result = verify_mcq(question, correct_answer, distractors, chunks, top_k=top_k)
                 render_verification_report(result)
 
 with tab2:
     st.header("Batch Quiz Verification")
-    st.caption("Paste a JSON array of MCQs or run the bundled 3-question DSA sample quiz.")
+    st.caption("Paste a JSON array of MCQs or run the bundled DSA sample quiz.")
 
     default_batch = json.dumps(sample_list, indent=2) if sample_list else "[]"
     batch_text = st.text_area("MCQs JSON", value=default_batch, height=220)
     run_batch_btn = st.button("Run Batch Audit", type="primary")
 
     if run_batch_btn:
-        if not active_pdf:
+        if pdf_bytes is None:
             st.error("Please upload a PDF or enable the sample PDF in the sidebar.")
         else:
             try:
@@ -122,8 +146,8 @@ with tab2:
                 items = []
 
             if items:
-                with st.spinner(f"Auditing {len(items)} MCQs against PDF..."):
-                    chunks = extract_pdf_chunks(active_pdf)
+                with st.spinner(f"Auditing {len(items)} MCQs against cached PDF..."):
+                    chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
                     results = []
                     for item in items:
                         res = verify_mcq(
@@ -131,6 +155,7 @@ with tab2:
                             item["correct_answer"],
                             item["distractors"],
                             chunks,
+                            top_k=top_k,
                         )
                         res["question"] = item["question"]
                         results.append(res)
@@ -147,6 +172,23 @@ with tab2:
                 m1.metric("Grounded Questions", f"{grounded_count}/{len(results)}")
                 m2.metric("Flagged / Ungrounded", len(results) - grounded_count)
                 m3.metric("Avg Distractor Plausibility", f"{avg_plaus}/100")
+
+                export_rows = [
+                    {
+                        "question": r["question"],
+                        "is_grounded": r.get("is_grounded"),
+                        "confidence": r.get("grounding_confidence"),
+                        "supporting_page": r.get("supporting_page"),
+                        "verdict": r.get("grounding_verdict"),
+                    }
+                    for r in results
+                ]
+                st.download_button(
+                    "Download Audit Report (CSV)",
+                    data=pd.DataFrame(export_rows).to_csv(index=False).encode("utf-8"),
+                    file_name="mcq_audit_report.csv",
+                    mime="text/csv",
+                )
 
                 for i, r in enumerate(results, start=1):
                     status = "✅ Grounded" if r.get("is_grounded") else "❌ Ungrounded"
