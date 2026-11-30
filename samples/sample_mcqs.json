@@ -1,0 +1,22 @@
+[
+  {
+    "question": "What is the output of:\nint a[] = {4, 8, 12, 16};\ncout << *(a + 1);",
+    "correct_answer": "8",
+    "distractors": ["4", "12", "Address of a[1]"]
+  },
+  {
+    "question": "Evaluate the following postfix expression: 2 3 4 * +",
+    "correct_answer": "14",
+    "distractors": ["20", "24", "10"]
+  },
+  {
+    "question": "What will be printed?\nint a[] = {5, 10, 15, 20};\nint sum = 0;\nfor(int i = 0; i < 4; i++) sum += a[i];\ncout << sum;",
+    "correct_answer": "50",
+    "distractors": ["45", "40", "55"]
+  },
+   {
+    "question": "Which protocol is used for secure web browsing?",
+    "correct_answer": "HTTPS",
+    "distractors": ["HTTP", "FTP", "SMTP"]
+  }
+]

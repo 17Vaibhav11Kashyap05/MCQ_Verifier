@@ -1,6 +1,8 @@
 import json
 import os
 import pdfplumber
+import requests
+import urllib3
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -8,14 +10,15 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 load_dotenv()
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 MODEL_ID = "gemini-3.5-flash-lite"
 
 
-def extract_pdf_chunks(pdf_file, chunk_size: int = 900, overlap: int = 150):
+def extract_pdf_chunks(pdf_source, chunk_size: int = 900, overlap: int = 150):
     """Extract overlapping text chunks with exact page numbers from a PDF."""
     chunks = []
-    with pdfplumber.open(pdf_file) as pdf:
+    with pdfplumber.open(pdf_source) as pdf:
         for page_idx, page in enumerate(pdf.pages, start=1):
             text = (page.extract_text() or "").strip()
             if not text:
@@ -56,6 +59,19 @@ def analyze_length_parity(correct_answer: str, distractors: list[str]):
     return flags
 
 
+def compute_lexical_similarity(correct_answer: str, distractors: list[str]):
+    """Compute TF-IDF cosine similarity between correct answer and each distractor."""
+    if not distractors:
+        return []
+    try:
+        vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
+        matrix = vectorizer.fit_transform([correct_answer] + distractors)
+        sims = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+        return [round(float(s) * 100, 1) for s in sims]
+    except ValueError:
+        return [0.0 for _ in distractors]
+
+
 def verify_mcq(question: str, correct_answer: str, distractors: list[str], chunks: list[dict]):
     """Run retrieval + Gemini grounding & distractor critique."""
     query = f"{question} {correct_answer}"
@@ -65,6 +81,7 @@ def verify_mcq(question: str, correct_answer: str, distractors: list[str], chunk
     )
 
     length_flags = analyze_length_parity(correct_answer, distractors)
+    lex_sims = compute_lexical_similarity(correct_answer, distractors)
 
     prompt = f"""
 You are an academic MCQ Grounding & Distractor Verification Agent.
@@ -97,17 +114,33 @@ Return ONLY valid JSON with this exact schema:
 }}
 """
 
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-    response = client.models.generate_content(
-        model=MODEL_ID,
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    result = json.loads(response.text)
+    api_key = os.getenv("GEMINI_API_KEY")
+    gen_config = types.GenerateContentConfig(response_mime_type="application/json")
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=MODEL_ID,
+            contents=prompt,
+            config=gen_config,
+        )
+        raw_text = response.text
+    except Exception:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_ID}:generateContent?key={api_key}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        r = requests.post(url, json=payload, verify=False, timeout=60)
+        r.raise_for_status()
+        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+    result = json.loads(raw_text)
 
     for idx, item in enumerate(result.get("distractors", [])):
         if idx < len(length_flags):
             item["length_mismatch"] = length_flags[idx]
+        if idx < len(lex_sims):
+            item["lexical_similarity"] = lex_sims[idx]
 
     result["retrieved_chunks"] = top_chunks
     return result
