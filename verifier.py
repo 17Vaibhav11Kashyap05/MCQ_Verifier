@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import pdfplumber
 import requests
 import urllib3
@@ -12,7 +13,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-MODEL_ID = "gemini-3.5-flash-lite"
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
 
 def extract_pdf_chunks(pdf_source, chunk_size: int = 900, overlap: int = 150):
@@ -72,6 +73,43 @@ def compute_lexical_similarity(correct_answer: str, distractors: list[str]):
         return [0.0 for _ in distractors]
 
 
+def _call_gemini_json(prompt: str) -> dict:
+    """Call Gemini with SSL fallback, retries, and model fallback on transient 503/429 errors."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    gen_config = types.GenerateContentConfig(response_mime_type="application/json")
+    last_error = None
+
+    for model_id in MODELS:
+        for attempt in range(3):
+            try:
+                try:
+                    client = genai.Client(api_key=api_key)
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=gen_config,
+                    )
+                    return json.loads(response.text)
+                except Exception as sdk_err:
+                    # Fallback to direct REST if campus Wi-Fi blocks httpx SSL
+                    if "certificate" in str(sdk_err).lower() or "ssl" in str(sdk_err).lower():
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
+                        payload = {
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json"},
+                        }
+                        r = requests.post(url, json=payload, verify=False, timeout=60)
+                        r.raise_for_status()
+                        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        return json.loads(raw_text)
+                    raise sdk_err
+            except Exception as err:
+                last_error = err
+                time.sleep(1.5 * (attempt + 1))
+
+    raise RuntimeError(f"Gemini API failed after retries: {last_error}")
+
+
 def verify_mcq(question: str, correct_answer: str, distractors: list[str], chunks: list[dict]):
     """Run retrieval + Gemini grounding & distractor critique."""
     query = f"{question} {correct_answer}"
@@ -114,27 +152,7 @@ Return ONLY valid JSON with this exact schema:
 }}
 """
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    gen_config = types.GenerateContentConfig(response_mime_type="application/json")
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=MODEL_ID,
-            contents=prompt,
-            config=gen_config,
-        )
-        raw_text = response.text
-    except Exception:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_ID}:generateContent?key={api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
-        }
-        r = requests.post(url, json=payload, verify=False, timeout=60)
-        r.raise_for_status()
-        raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-
-    result = json.loads(raw_text)
+    result = _call_gemini_json(prompt)
 
     for idx, item in enumerate(result.get("distractors", [])):
         if idx < len(length_flags):
