@@ -1,0 +1,9 @@
+streamlit
+pdfplumber
+google-genai
+python-dotenv
+scikit-learn
+pandas
+altair
+requests
+urllib3
