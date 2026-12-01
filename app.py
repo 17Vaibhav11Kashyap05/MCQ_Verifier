@@ -9,6 +9,7 @@ from verifier import (
     DEFAULT_TOP_K,
     extract_pdf_chunks,
     generate_mcqs_from_chunks,
+    prescreen_batch_mcqs,
     verify_mcq,
 )
 
@@ -279,7 +280,7 @@ with tab1:
 
 with tab2:
     st.header("Batch Quiz Verification")
-    st.caption("Upload a `.json` or `.csv` quiz file (columns: `question, correct_answer, distractor_1, distractor_2, distractor_3`), or edit the JSON below.")
+    st.caption("Upload a `.json` or `.csv` quiz file (200, 400, or 800+ MCQs supported), or edit the JSON below.")
 
     uploaded_quiz = st.file_uploader("Upload Quiz File (.json or .csv)", type=["json", "csv"])
     default_batch = json.dumps(sample_list, indent=2) if sample_list else "[]"
@@ -293,6 +294,18 @@ with tab2:
             st.error(f"Could not parse `{uploaded_quiz.name}`: {e}")
 
     batch_text = st.text_area("MCQs JSON", value=default_batch, height=220)
+    audit_col1, audit_col2 = st.columns([2, 1])
+    with audit_col1:
+        audit_limit = st.number_input(
+            "Gemini Deep Audit Limit (all MCQs still get instant TF-IDF pre-screening)",
+            min_value=1,
+            max_value=5000,
+            value=10,
+            step=10,
+        )
+    with audit_col2:
+        audit_all = st.checkbox("Audit All Loaded MCQs", value=False)
+
     run_batch_btn = st.button("Run Batch Audit", type="primary")
 
     if run_batch_btn:
@@ -306,19 +319,30 @@ with tab2:
                 items = []
 
             if items:
-                with st.spinner(f"Auditing {len(items)} MCQs against cached PDF..."):
-                    chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
-                    results = []
-                    for item in items:
-                        res = verify_mcq(
-                            item["question"],
-                            item["correct_answer"],
-                            item["distractors"],
-                            chunks,
-                            top_k=top_k,
-                        )
-                        res["question"] = item["question"]
-                        results.append(res)
+                chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
+                with st.spinner(f"Pre-screening all {len(items)} MCQs locally..."):
+                    prescreen = prescreen_batch_mcqs(items, chunks, top_k=top_k)
+
+                strong_matches = sum(1 for p in prescreen if p["tfidf_score"] >= 0.15)
+                p1, p2, p3 = st.columns(3)
+                p1.metric("Total MCQs Loaded", len(items))
+                p2.metric("TF-IDF Source Matches", f"{strong_matches}/{len(items)}")
+                p3.metric("Length-Mismatch Flags", sum(p["length_flag_count"] for p in prescreen))
+
+                audit_subset = items if audit_all else items[: int(audit_limit)]
+                progress = st.progress(0, text=f"Running Gemini Deep Audit on {len(audit_subset)} of {len(items)} MCQs...")
+                results = []
+                for idx, item in enumerate(audit_subset):
+                    res = verify_mcq(
+                        item["question"],
+                        item["correct_answer"],
+                        item["distractors"],
+                        chunks,
+                        top_k=top_k,
+                    )
+                    res["question"] = item["question"]
+                    results.append(res)
+                    progress.progress((idx + 1) / len(audit_subset), text=f"Verified {idx + 1}/{len(audit_subset)} MCQs")
 
                 render_batch_dashboard(results, export_filename="mcq_audit_report.csv")
 

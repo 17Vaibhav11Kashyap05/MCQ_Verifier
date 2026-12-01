@@ -241,3 +241,33 @@ Return JSON with this exact schema:
 """
     data = _call_gemini_json(user_prompt, system_instruction=GENERATOR_SYSTEM_INSTRUCTION)
     return data.get("mcqs", [])
+
+
+def prescreen_batch_mcqs(
+    items: list[dict], chunks: list[dict], top_k: int = DEFAULT_TOP_K
+) -> list[dict]:
+    """Run instant vectorized TF-IDF matching & parity checks across 200-800+ MCQs."""
+    if not chunks or not items:
+        return []
+    corpus = [c["text"] for c in chunks]
+    queries = [f"{m['question']} {m['correct_answer']}" for m in items]
+    vectorizer = TfidfVectorizer(stop_words="english")
+    matrix = vectorizer.fit_transform(corpus + queries)
+    chunk_vecs = matrix[: len(corpus)]
+    query_vecs = matrix[len(corpus) :]
+    sim_matrix = cosine_similarity(query_vecs, chunk_vecs)
+
+    screened = []
+    for idx, item in enumerate(items):
+        scores = sim_matrix[idx]
+        top_idx = int(scores.argmax())
+        best_score = float(scores[top_idx])
+        best_page = chunks[top_idx]["page"]
+        len_flags = analyze_length_parity(item["correct_answer"], item["distractors"])
+        screened.append({
+            "question": item["question"],
+            "best_page": best_page,
+            "tfidf_score": round(best_score, 3),
+            "length_flag_count": sum(1 for f in len_flags if f),
+        })
+    return screened
