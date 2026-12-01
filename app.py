@@ -1,5 +1,6 @@
 import json
 import os
+import altair as alt
 import pandas as pd
 import streamlit as st
 from verifier import (
@@ -7,6 +8,7 @@ from verifier import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_TOP_K,
     extract_pdf_chunks,
+    generate_mcqs_from_chunks,
     verify_mcq,
 )
 
@@ -14,8 +16,41 @@ SAMPLE_PDF_PATH = os.path.join("samples", "DSA_90_MCQs_Cpp_Logical.pdf")
 SAMPLE_JSON_PATH = os.path.join("samples", "sample_mcqs.json")
 
 st.set_page_config(page_title="Source-Grounded MCQ Verifier", page_icon="✅", layout="wide")
-st.title("Source-Grounded MCQ & Distractor Verifier")
-st.caption("Verify factual grounding against textbook PDFs and audit distractor plausibility.")
+
+st.markdown(
+    """
+    <style>
+    .hero-box {
+        background: linear-gradient(135deg, rgba(37, 99, 235, 0.16), rgba(16, 185, 129, 0.12));
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 14px;
+        padding: 1.15rem 1.4rem;
+        margin-bottom: 1rem;
+    }
+    .hero-title {
+        font-size: 1.85rem;
+        font-weight: 700;
+        margin: 0 0 0.25rem 0;
+    }
+    .hero-sub {
+        opacity: 0.85;
+        margin: 0;
+        font-size: 0.96rem;
+    }
+    div[data-testid="stMetric"] {
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 12px;
+        padding: 0.75rem 1rem;
+    }
+    </style>
+    <div class="hero-box">
+        <div class="hero-title">Source-Grounded MCQ &amp; Distractor Verifier</div>
+        <p class="hero-sub">Multi-Agent Quiz Auditor: TF-IDF Passage Retrieval · Gemini Grounding Agent · Distractor Critic · Self-Verifying Generator</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 for key in ["q", "ans", "d1", "d2", "d3"]:
     st.session_state.setdefault(key, "")
@@ -147,7 +182,71 @@ def render_verification_report(result: dict, allow_rewrite: bool = False):
                     )
 
 
-tab1, tab2 = st.tabs(["Single MCQ Verifier", "Batch Quiz Scorecard"])
+def render_batch_dashboard(results: list[dict], export_filename: str):
+    """Render KPI metrics, Altair quality chart, CSV download, and per-question reports."""
+    grounded_count = sum(1 for r in results if r.get("is_grounded"))
+    all_scores = [
+        d.get("plausibility_score", 0)
+        for r in results
+        for d in r.get("distractors", [])
+    ]
+    avg_plaus = round(sum(all_scores) / max(len(all_scores), 1), 1)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Grounded Questions", f"{grounded_count}/{len(results)}")
+    m2.metric("Flagged / Ungrounded", len(results) - grounded_count)
+    m3.metric("Avg Distractor Plausibility", f"{avg_plaus}/100")
+
+    chart_rows = []
+    for i, r in enumerate(results, start=1):
+        d_scores = [d.get("plausibility_score", 0) for d in r.get("distractors", [])]
+        q_plaus = round(sum(d_scores) / max(len(d_scores), 1), 1)
+        chart_rows.append({"Question": f"Q{i}", "Metric": "Grounding Confidence", "Score": r.get("grounding_confidence", 0)})
+        chart_rows.append({"Question": f"Q{i}", "Metric": "Avg Distractor Plausibility", "Score": q_plaus})
+
+    chart_df = pd.DataFrame(chart_rows)
+    chart = (
+        alt.Chart(chart_df)
+        .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+        .encode(
+            x=alt.X("Question:N", sort=None),
+            y=alt.Y("Score:Q", scale=alt.Scale(domain=[0, 100])),
+            color=alt.Color("Metric:N", scale=alt.Scale(range=["#10b981", "#3b82f6"])),
+            xOffset="Metric:N",
+            tooltip=["Question", "Metric", "Score"],
+        )
+        .properties(height=250, title="Quiz Quality Breakdown (Grounding vs. Distractor Plausibility)")
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+    export_rows = [
+        {
+            "question": r["question"],
+            "is_grounded": r.get("is_grounded"),
+            "confidence": r.get("grounding_confidence"),
+            "supporting_page": r.get("supporting_page"),
+            "verdict": r.get("grounding_verdict"),
+        }
+        for r in results
+    ]
+    st.download_button(
+        "Download Audit Report (CSV)",
+        data=pd.DataFrame(export_rows).to_csv(index=False).encode("utf-8"),
+        file_name=export_filename,
+        mime="text/csv",
+    )
+
+    for i, r in enumerate(results, start=1):
+        status = "✅ Grounded" if r.get("is_grounded") else "❌ Ungrounded"
+        with st.expander(f"Q{i} ({status}): {r['question'][:75]}..."):
+            render_verification_report(r)
+
+
+tab1, tab2, tab3 = st.tabs([
+    "Single MCQ Verifier",
+    "Batch Quiz Scorecard",
+    "Auto-Generate & Verify (Multi-Agent)",
+])
 
 with tab1:
     col1, col2 = st.columns([1, 1])
@@ -221,37 +320,37 @@ with tab2:
                         res["question"] = item["question"]
                         results.append(res)
 
-                grounded_count = sum(1 for r in results if r.get("is_grounded"))
-                all_scores = [
-                    d.get("plausibility_score", 0)
-                    for r in results
-                    for d in r.get("distractors", [])
-                ]
-                avg_plaus = round(sum(all_scores) / max(len(all_scores), 1), 1)
+                render_batch_dashboard(results, export_filename="mcq_audit_report.csv")
 
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Grounded Questions", f"{grounded_count}/{len(results)}")
-                m2.metric("Flagged / Ungrounded", len(results) - grounded_count)
-                m3.metric("Avg Distractor Plausibility", f"{avg_plaus}/100")
+with tab3:
+    st.header("Self-Verifying MCQ Studio")
+    st.caption("Agent 1 drafts fresh MCQs from your textbook PDF; Agent 2 & Agent 3 immediately verify grounding and distractor quality.")
 
-                export_rows = [
-                    {
-                        "question": r["question"],
-                        "is_grounded": r.get("is_grounded"),
-                        "confidence": r.get("grounding_confidence"),
-                        "supporting_page": r.get("supporting_page"),
-                        "verdict": r.get("grounding_verdict"),
-                    }
-                    for r in results
-                ]
-                st.download_button(
-                    "Download Audit Report (CSV)",
-                    data=pd.DataFrame(export_rows).to_csv(index=False).encode("utf-8"),
-                    file_name="mcq_audit_report.csv",
-                    mime="text/csv",
-                )
+    gen_count = st.slider("Number of MCQs to generate & verify", 2, 5, 3)
+    gen_btn = st.button("Generate & Audit MCQs from PDF", type="primary")
 
-                for i, r in enumerate(results, start=1):
-                    status = "✅ Grounded" if r.get("is_grounded") else "❌ Ungrounded"
-                    with st.expander(f"Q{i} ({status}): {r['question'][:75]}..."):
-                        render_verification_report(r)
+    if gen_btn:
+        if pdf_bytes is None:
+            st.error("Please upload a PDF or enable the sample PDF in the sidebar.")
+        else:
+            with st.spinner("Agent 1 drafting MCQs from PDF..."):
+                chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
+                generated_items = generate_mcqs_from_chunks(chunks, count=gen_count)
+
+            if not generated_items:
+                st.error("No MCQs could be generated from this PDF.")
+            else:
+                with st.spinner(f"Agent 2 & 3 verifying {len(generated_items)} generated MCQs..."):
+                    gen_results = []
+                    for item in generated_items:
+                        res = verify_mcq(
+                            item["question"],
+                            item["correct_answer"],
+                            item["distractors"],
+                            chunks,
+                            top_k=top_k,
+                        )
+                        res["question"] = item["question"]
+                        gen_results.append(res)
+
+                render_batch_dashboard(gen_results, export_filename="generated_verified_mcqs.csv")

@@ -14,7 +14,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# --- Configuration Constants (no magic numbers buried in functions) ---
+# --- Configuration Constants ---
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 DEFAULT_CHUNK_SIZE = 900
 DEFAULT_CHUNK_OVERLAP = 150
@@ -27,6 +27,13 @@ SYSTEM_INSTRUCTION = (
     "Evaluate every question and option strictly against the provided textbook passages. "
     "Never invent facts outside the source text, cite exact verbatim quotes when grounded, "
     "and return ONLY valid JSON matching the requested schema."
+)
+
+GENERATOR_SYSTEM_INSTRUCTION = (
+    "You are an academic MCQ Authoring Agent. "
+    "Create clear, conceptual multiple-choice questions strictly grounded in the provided passages, "
+    "with 1 unambiguous correct answer and 3 plausible, same-domain distractors. "
+    "Return ONLY valid JSON matching the requested schema."
 )
 
 
@@ -194,7 +201,7 @@ def verify_mcq(
     lex_sims = compute_lexical_similarity(correct_answer, distractors)
 
     user_prompt = build_user_prompt(question, correct_answer, distractors, top_chunks)
-    result = _call_gemini_json(user_prompt)
+    result = _call_gemini_json(user_prompt, system_instruction=SYSTEM_INSTRUCTION)
 
     for idx, item in enumerate(result.get("distractors", [])):
         if idx < len(length_flags):
@@ -204,3 +211,33 @@ def verify_mcq(
 
     result["retrieved_chunks"] = top_chunks
     return result
+
+
+def generate_mcqs_from_chunks(chunks: list[dict], count: int = 3) -> list[dict]:
+    """Sample diverse passages from the PDF and generate grounded MCQs for self-audit."""
+    if not chunks:
+        return []
+    step = max(len(chunks) // count, 1)
+    sampled = [chunks[i] for i in range(0, len(chunks), step)][:count]
+    passages_block = "\n\n".join(
+        [f"[Page {c['page']}]\n{c['text']}" for c in sampled]
+    )
+
+    user_prompt = f"""
+SOURCE PASSAGES:
+{passages_block}
+
+Generate exactly {count} distinct multiple-choice questions strictly based on the passages above.
+Return JSON with this exact schema:
+{{
+  "mcqs": [
+    {{
+      "question": "question text",
+      "correct_answer": "exact correct answer",
+      "distractors": ["distractor 1", "distractor 2", "distractor 3"]
+    }}
+  ]
+}}
+"""
+    data = _call_gemini_json(user_prompt, system_instruction=GENERATOR_SYSTEM_INSTRUCTION)
+    return data.get("mcqs", [])
