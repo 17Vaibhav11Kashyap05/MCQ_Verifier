@@ -202,6 +202,10 @@ def verify_mcq(
 
     user_prompt = build_user_prompt(question, correct_answer, distractors, top_chunks)
     result = _call_gemini_json(user_prompt, system_instruction=SYSTEM_INSTRUCTION)
+    if isinstance(result, list):
+        result = result[0] if result and isinstance(result[0], dict) else {}
+    if not isinstance(result, dict):
+        result = {}
 
     for idx, item in enumerate(result.get("distractors", [])):
         if idx < len(length_flags):
