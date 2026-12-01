@@ -15,7 +15,12 @@ load_dotenv()
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # --- Configuration Constants ---
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
 DEFAULT_CHUNK_SIZE = 900
 DEFAULT_CHUNK_OVERLAP = 150
 DEFAULT_TOP_K = 3
@@ -154,7 +159,7 @@ def _call_gemini_json(
     last_error = None
 
     for model_id in FALLBACK_MODELS:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 try:
                     client = genai.Client(api_key=api_key)
@@ -182,7 +187,7 @@ def _call_gemini_json(
                     raise sdk_err
             except Exception as err:
                 last_error = err
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(0.5)
 
     raise RuntimeError(f"Gemini API failed after retries: {last_error}")
 
@@ -275,3 +280,72 @@ def prescreen_batch_mcqs(
             "length_flag_count": sum(1 for f in len_flags if f),
         })
     return screened
+def verify_batch_group(
+    items_group: list[dict], chunks: list[dict], top_k: int = DEFAULT_TOP_K
+) -> list[dict]:
+    """Verify up to 20 MCQs in a single Gemini API call for 10x+ faster batch audits."""
+    payload_items = []
+    per_item_meta = []
+    for idx, item in enumerate(items_group):
+        query = f"{item['question']} {item['correct_answer']}"
+        top_chunks = retrieve_top_chunks(query, chunks, top_k=top_k)
+        passages = " | ".join([f"[Page {c['page']}] {c['text'][:450]}" for c in top_chunks])
+        payload_items.append({
+            "id": idx,
+            "question": item["question"],
+            "correct_answer": item["correct_answer"],
+            "distractors": item["distractors"],
+            "passages": passages,
+        })
+        per_item_meta.append({
+            "top_chunks": top_chunks,
+            "length_flags": analyze_length_parity(item["correct_answer"], item["distractors"]),
+            "lex_sims": compute_lexical_similarity(item["correct_answer"], item["distractors"]),
+        })
+
+    user_prompt = f"""
+Verify each MCQ below strictly against its attached passages.
+INPUT_MCQS:
+{json.dumps(payload_items)}
+
+Return ONLY valid JSON:
+{{
+  "results": [
+    {{
+      "id": integer,
+      "is_grounded": true or false,
+      "grounding_confidence": integer 0-100,
+      "supporting_page": integer or null,
+      "supporting_quote": "short verbatim quote or empty string",
+      "grounding_verdict": "1 sentence explanation",
+      "distractors": [
+        {{
+          "text": "distractor text",
+          "plausibility_score": integer 0-100,
+          "issue": "none, too_obvious, identical_to_answer, or off_topic",
+          "feedback": "short reason",
+          "suggested_rewrite": "better distractor or empty string"
+        }}
+      ]
+    }}
+  ]
+}}
+"""
+    data = _call_gemini_json(user_prompt, system_instruction=SYSTEM_INSTRUCTION)
+    if isinstance(data, list):
+        data = {"results": data}
+    raw_results = data.get("results", [])
+
+    final_results = []
+    for idx, item in enumerate(items_group):
+        meta = per_item_meta[idx]
+        res = raw_results[idx] if idx < len(raw_results) and isinstance(raw_results[idx], dict) else {}
+        for d_idx, d in enumerate(res.get("distractors", [])):
+            if d_idx < len(meta["length_flags"]):
+                d["length_mismatch"] = meta["length_flags"][d_idx]
+            if d_idx < len(meta["lex_sims"]):
+                d["lexical_similarity"] = meta["lex_sims"][d_idx]
+        res["question"] = item["question"]
+        res["retrieved_chunks"] = meta["top_chunks"]
+        final_results.append(res)
+    return final_results

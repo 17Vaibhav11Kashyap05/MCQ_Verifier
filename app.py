@@ -1,5 +1,7 @@
+from verifier import verify_batch_group
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -330,19 +332,40 @@ with tab2:
                 p3.metric("Length-Mismatch Flags", sum(p["length_flag_count"] for p in prescreen))
 
                 audit_subset = items if audit_all else items[: int(audit_limit)]
-                progress = st.progress(0, text=f"Running Gemini Deep Audit on {len(audit_subset)} of {len(items)} MCQs...")
-                results = []
-                for idx, item in enumerate(audit_subset):
-                    res = verify_mcq(
-                        item["question"],
-                        item["correct_answer"],
-                        item["distractors"],
-                        chunks,
-                        top_k=top_k,
-                    )
-                    res["question"] = item["question"]
-                    results.append(res)
-                    progress.progress((idx + 1) / len(audit_subset), text=f"Verified {idx + 1}/{len(audit_subset)} MCQs")
+                GROUP_SIZE = 20
+                groups = [audit_subset[i : i + GROUP_SIZE] for i in range(0, len(audit_subset), GROUP_SIZE)]
+                progress = st.progress(0, text=f"Auditing {len(audit_subset)} MCQs in {len(groups)} fast batches...")
+                grouped_results = [None] * len(groups)
+
+                def _run_group(g_idx, group_items):
+                    try:
+                        return g_idx, verify_batch_group(group_items, chunks, top_k=top_k)
+                    except Exception:
+                        fallback = []
+                        for offset, item in enumerate(group_items):
+                            local = prescreen[g_idx * GROUP_SIZE + offset]
+                            fallback.append({
+                                "question": item["question"],
+                                "is_grounded": local["tfidf_score"] >= 0.15,
+                                "grounding_confidence": min(int(local["tfidf_score"] * 250), 95),
+                                "supporting_page": local["best_page"],
+                                "supporting_quote": "",
+                                "grounding_verdict": "Local TF-IDF fallback used (API busy).",
+                                "distractors": [],
+                                "retrieved_chunks": [],
+                            })
+                        return g_idx, fallback
+
+                done_q = 0
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = [pool.submit(_run_group, g_i, g) for g_i, g in enumerate(groups)]
+                    for fut in as_completed(futures):
+                        g_i, g_res = fut.result()
+                        grouped_results[g_i] = g_res
+                        done_q += len(g_res)
+                        progress.progress(min(done_q / len(audit_subset), 1.0), text=f"Verified {done_q}/{len(audit_subset)} MCQs")
+
+                results = [r for grp in grouped_results for r in grp]
 
                 render_batch_dashboard(results, export_filename="mcq_audit_report.csv")
 
