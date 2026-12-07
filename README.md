@@ -2,7 +2,7 @@
 
 An AI-powered quiz auditing and authoring studio that verifies whether multiple-choice questions are strictly grounded in source textbooks and evaluates distractor quality.
 
-**Live Demo:** `<[url](https://mcqverifier-uxgzfpklktjvl9nu7onryw.streamlit.app/)>`
+**Live Demo:** https://mcqverifier-uxgzfpklktjvl9nu7onryw.streamlit.app/
 
 ## Problem
 AI-generated practice quizzes often hallucinate facts absent from the assigned material or include weak distractors (off-topic choices or length giveaways) that fail to test real understanding.
