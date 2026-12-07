@@ -1,27 +1,26 @@
 # Source-Grounded MCQ & Distractor Verifier
 
-Built for **NEXTGEN AI Hackathon 2026** (Theme: *AI for Education* — [PS-08](https://aihackathon-t.vercel.app/problems/ps-08)).
+An AI-powered quiz auditing and authoring studio that verifies whether multiple-choice questions are strictly grounded in source textbooks and evaluates distractor quality.
+
+**Live Demo:** `<paste-your-streamlit-app-url-here>`
 
 ## Problem
-AI-generated practice quizzes often hallucinate facts not present in the source material or include obviously weak distractors (off-topic options or length giveaways) that fail to test real understanding.
+AI-generated practice quizzes often hallucinate facts absent from the assigned material or include weak distractors (off-topic choices or length giveaways) that fail to test real understanding.
 
-## Solution
-An agentic verification pipeline that:
-1. **Indexes textbook PDFs** into overlapping, page-numbered passages.
-2. **Retrieves matching source context** for each MCQ using TF-IDF cosine similarity.
-3. **Verifies factual grounding** via a Gemini-powered Grounding Agent that returns a `Grounded / Ungrounded` verdict, confidence score, and exact supporting page/quote.
-4. **Scores distractor quality** via a Distractor Critic Agent + length-parity checks, flagging weak options and suggesting stronger replacements.
+## Key Features
+* **Single MCQ Verifier:** Indexes textbook PDFs by page, retrieves the top matching passages via TF-IDF cosine similarity, verifies verbatim source support with page citations, and scores each distractor (`0–100`) with **One-Click Apply Rewrite** suggestions.
+* **Batch Quiz Scorecard:** Supports `.json` and `.csv` uploads (`200–400+` MCQs), runs instant local TF-IDF pre-screening, audits in parallel grouped Gemini batches, plots a Grounding vs. Distractor Plausibility chart (`Altair`), and exports an audit report CSV.
+* **Self-Verifying MCQ Studio (Multi-Agent):** Agent 1 drafts fresh MCQs from sampled PDF passages while the Grounding and Distractor Critic agents immediately verify them.
+* **Resilient Pipeline:** Cached PDF parsing (`@st.cache_data`), live sidebar tuning (`Chunk Size`, `Overlap`, `Top-K`), and automatic model/REST fallbacks.
 
-## AI Tools, APIs & Libraries Used
-* **LLM & Agentic Verification:** Google Gemini API (`gemini-3.5-flash-lite` via `google-genai`)
-* **PDF Extraction:** `pdfplumber`
-* **Retrieval & Similarity:** `scikit-learn` (`TfidfVectorizer`, `cosine_similarity`)
-* **Frontend UI:** `streamlit`
-* **Environment Management:** `python-dotenv`
-* **Sample Data:** `samples/DSA_90_MCQs_Cpp_Logical.pdf`
+## Tech Stack
+* **AI & Agents:** Google Gemini API (`gemini-3.5-flash-lite` with automatic fallback models via `google-genai`)
+* **Retrieval & Scoring:** `scikit-learn` (`TfidfVectorizer`, `cosine_similarity`), `pdfplumber`
+* **Frontend & Visuals:** `Streamlit`, `Altair`, `pandas`
+* **Testing:** `pytest`
 
-## How to Run Locally
-1. Clone the repo and navigate to the project folder:
+## Run Locally
+1. Clone the repository:
    ```bat
    git clone https://github.com/17Vaibhav11Kashyap05/MCQ_Verifier.git
    cd MCQ_Verifier
@@ -30,7 +29,7 @@ An agentic verification pipeline that:
    ```bat
    python -m venv .venv
    .venv\Scripts\activate
-   pip install streamlit pdfplumber google-genai python-dotenv scikit-learn
+   pip install -r requirements.txt
    ```
 3. Add your Gemini API key in a `.env` file:
    ```env
@@ -40,3 +39,9 @@ An agentic verification pipeline that:
    ```bat
    streamlit run app.py
    ```
+
+## Run Tests
+```bat
+pip install pytest
+pytest
+```
