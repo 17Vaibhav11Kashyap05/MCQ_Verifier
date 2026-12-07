@@ -1,17 +1,19 @@
-from verifier import verify_batch_group
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import altair as alt
 import pandas as pd
 import streamlit as st
 from verifier import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_HYBRID_WEIGHT,
     DEFAULT_TOP_K,
+    embed_texts,
     extract_pdf_chunks,
     generate_mcqs_from_chunks,
     prescreen_batch_mcqs,
+    verify_batch_group,
     verify_mcq,
 )
 
@@ -49,7 +51,7 @@ st.markdown(
     </style>
     <div class="hero-box">
         <div class="hero-title">Source-Grounded MCQ &amp; Distractor Verifier</div>
-        <p class="hero-sub">Multi-Agent Quiz Auditor: TF-IDF Passage Retrieval · Gemini Grounding Agent · Distractor Critic · Self-Verifying Generator</p>
+        <p class="hero-sub">Multi-Agent Quiz Auditor: Hybrid Semantic + TF-IDF Retrieval · Gemini Grounding Agent · Distractor Critic · Self-Verifying Generator</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -68,6 +70,12 @@ def apply_rewrite(field_key: str, new_value: str):
 def get_cached_chunks(pdf_bytes: bytes, chunk_size: int, overlap: int) -> list[dict]:
     """Cache PDF parsing across runs so repeated verifications are instant."""
     return extract_pdf_chunks(pdf_bytes, chunk_size=chunk_size, overlap=overlap)
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_embeddings(chunk_texts: tuple[str, ...]):
+    """Cache dense Gemini embeddings for the active PDF chunks."""
+    return embed_texts(list(chunk_texts), task_type="RETRIEVAL_DOCUMENT")
 
 
 @st.cache_data(show_spinner=False)
@@ -130,6 +138,8 @@ with st.sidebar:
         chunk_size = st.slider("Chunk Size (chars)", 400, 1500, DEFAULT_CHUNK_SIZE, 100)
         chunk_overlap = st.slider("Chunk Overlap (chars)", 50, 300, DEFAULT_CHUNK_OVERLAP, 50)
         top_k = st.slider("Top-K Retrieved Passages", 1, 5, DEFAULT_TOP_K, 1)
+        use_hybrid = st.checkbox("Enable Hybrid Semantic Search (Gemini Embeddings)", value=True)
+        semantic_weight = st.slider("Semantic vs. TF-IDF Weight", 0.0, 1.0, DEFAULT_HYBRID_WEIGHT, 0.1)
 
     st.divider()
     st.subheader("Quick Demo Presets")
@@ -157,9 +167,14 @@ def render_verification_report(result: dict, allow_rewrite: bool = False):
     if result.get("supporting_quote"):
         st.info(f"**Supporting Quote (Page {result.get('supporting_page')}):** \"{result['supporting_quote']}\"")
 
-    with st.expander("Retrieved Textbook Passages (TF-IDF Match)", expanded=False):
+    with st.expander("Retrieved Textbook Passages (Hybrid Match)", expanded=False):
         for chunk in result.get("retrieved_chunks", []):
-            st.markdown(f"**Page {chunk['page']}** — Similarity Score: `{chunk['score']:.3f}`")
+            sem = chunk.get("semantic_score", 0.0)
+            lex = chunk.get("tfidf_score", chunk["score"])
+            st.markdown(
+                f"**Page {chunk['page']}** — Hybrid: `{chunk['score']:.3f}` "
+                f"(Semantic: `{sem:.3f}` | TF-IDF: `{lex:.3f}`)"
+            )
             st.caption(chunk["text"])
 
     st.subheader("Distractor Quality")
@@ -271,10 +286,21 @@ with tab1:
             elif not question.strip() or not correct_answer.strip() or not distractors:
                 st.warning("Please fill in the question, correct answer, and at least one distractor.")
             else:
-                with st.spinner("Extracting PDF (cached) & running verification agents..."):
+                with st.spinner("Extracting PDF, indexing embeddings & running verification agents..."):
                     chunks = get_cached_chunks(pdf_bytes, chunk_size, chunk_overlap)
+                    chunk_embs = (
+                        get_cached_embeddings(tuple(c["text"] for c in chunks))
+                        if use_hybrid
+                        else None
+                    )
                     st.session_state["last_single_result"] = verify_mcq(
-                        question, correct_answer, distractors, chunks, top_k=top_k
+                        question,
+                        correct_answer,
+                        distractors,
+                        chunks,
+                        top_k=top_k,
+                        chunk_embeddings=chunk_embs,
+                        semantic_weight=semantic_weight,
                     )
 
         if "last_single_result" in st.session_state:
@@ -366,7 +392,6 @@ with tab2:
                         progress.progress(min(done_q / len(audit_subset), 1.0), text=f"Verified {done_q}/{len(audit_subset)} MCQs")
 
                 results = [r for grp in grouped_results for r in grp]
-
                 render_batch_dashboard(results, export_filename="mcq_audit_report.csv")
 
 with tab3:
@@ -388,6 +413,11 @@ with tab3:
                 st.error("No MCQs could be generated from this PDF.")
             else:
                 with st.spinner(f"Agent 2 & 3 verifying {len(generated_items)} generated MCQs..."):
+                    chunk_embs = (
+                        get_cached_embeddings(tuple(c["text"] for c in chunks))
+                        if use_hybrid
+                        else None
+                    )
                     gen_results = []
                     for item in generated_items:
                         res = verify_mcq(
@@ -396,6 +426,8 @@ with tab3:
                             item["distractors"],
                             chunks,
                             top_k=top_k,
+                            chunk_embeddings=chunk_embs,
+                            semantic_weight=semantic_weight,
                         )
                         res["question"] = item["question"]
                         gen_results.append(res)

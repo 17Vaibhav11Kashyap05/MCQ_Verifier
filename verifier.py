@@ -2,6 +2,7 @@ import io
 import json
 import os
 import time
+import numpy as np
 import pdfplumber
 import requests
 import urllib3
@@ -21,9 +22,11 @@ FALLBACK_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
 ]
+EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_CHUNK_SIZE = 900
 DEFAULT_CHUNK_OVERLAP = 150
 DEFAULT_TOP_K = 3
+DEFAULT_HYBRID_WEIGHT = 0.5
 LENGTH_MISMATCH_RATIO = 2.0
 REQUEST_TIMEOUT_SEC = 60
 
@@ -77,6 +80,103 @@ def retrieve_top_chunks(
     top_indices = scores.argsort()[::-1][:top_k]
     return [
         {"page": chunks[i]["page"], "text": chunks[i]["text"], "score": float(scores[i])}
+        for i in top_indices
+    ]
+
+
+def embed_texts(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    dimensionality: int = 768,
+) -> np.ndarray | None:
+    """Embed a list of texts via Gemini Embeddings with batching and SSL fallback."""
+    if not texts:
+        return None
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return None
+
+    all_vectors = []
+    batch_size = 100
+    for i in range(0, len(texts), batch_size):
+        batch = [t[:6000] for t in texts[i : i + batch_size]]
+        try:
+            client = genai.Client(api_key=api_key)
+            resp = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=batch,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=dimensionality,
+                ),
+            )
+            all_vectors.extend([e.values for e in resp.embeddings])
+        except Exception as sdk_err:
+            err_text = str(sdk_err).lower()
+            if "certificate" in err_text or "ssl" in err_text:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:batchEmbedContents?key={api_key}"
+                requests_payload = [
+                    {
+                        "model": f"models/{EMBEDDING_MODEL}",
+                        "content": {"parts": [{"text": t}]},
+                        "taskType": task_type,
+                        "outputDimensionality": dimensionality,
+                    }
+                    for t in batch
+                ]
+                r = requests.post(
+                    url,
+                    json={"requests": requests_payload},
+                    verify=False,
+                    timeout=REQUEST_TIMEOUT_SEC,
+                )
+                r.raise_for_status()
+                all_vectors.extend([e["values"] for e in r.json()["embeddings"]])
+            else:
+                return None
+
+    arr = np.array(all_vectors, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    return arr / np.clip(norms, 1e-12, None)
+
+
+def retrieve_hybrid_chunks(
+    query: str,
+    chunks: list[dict],
+    top_k: int = DEFAULT_TOP_K,
+    chunk_embeddings: np.ndarray | None = None,
+    query_embedding: np.ndarray | None = None,
+    semantic_weight: float = DEFAULT_HYBRID_WEIGHT,
+) -> list[dict]:
+    """Rank chunks using weighted TF-IDF + dense semantic cosine similarity."""
+    if not chunks:
+        return []
+
+    corpus = [c["text"] for c in chunks]
+    vectorizer = TfidfVectorizer(stop_words="english")
+    matrix = vectorizer.fit_transform(corpus + [query])
+    tfidf_scores = cosine_similarity(matrix[-1], matrix[:-1]).flatten()
+
+    if (
+        chunk_embeddings is not None
+        and query_embedding is not None
+        and len(chunk_embeddings) == len(chunks)
+    ):
+        sem_scores = cosine_similarity(query_embedding.reshape(1, -1), chunk_embeddings).flatten()
+        combined = semantic_weight * sem_scores + (1.0 - semantic_weight) * tfidf_scores
+    else:
+        sem_scores = np.zeros_like(tfidf_scores)
+        combined = tfidf_scores
+
+    top_indices = combined.argsort()[::-1][:top_k]
+    return [
+        {
+            "page": chunks[i]["page"],
+            "text": chunks[i]["text"],
+            "score": float(combined[i]),
+            "tfidf_score": float(tfidf_scores[i]),
+            "semantic_score": float(sem_scores[i]),
+        }
         for i in top_indices
     ]
 
@@ -198,15 +298,31 @@ def verify_mcq(
     distractors: list[str],
     chunks: list[dict],
     top_k: int = DEFAULT_TOP_K,
+    chunk_embeddings: np.ndarray | None = None,
+    semantic_weight: float = DEFAULT_HYBRID_WEIGHT,
 ) -> dict:
-    """Retrieve matching passages and run Grounding + Distractor Critic verification."""
+    """Retrieve matching passages (hybrid TF-IDF + semantic) and run verification agents."""
     query = f"{question} {correct_answer}"
-    top_chunks = retrieve_top_chunks(query, chunks, top_k=top_k)
+    query_emb = None
+    if chunk_embeddings is not None:
+        q_vecs = embed_texts([query], task_type="RETRIEVAL_QUERY")
+        if q_vecs is not None:
+            query_emb = q_vecs[0]
+
+    top_chunks = retrieve_hybrid_chunks(
+        query,
+        chunks,
+        top_k=top_k,
+        chunk_embeddings=chunk_embeddings,
+        query_embedding=query_emb,
+        semantic_weight=semantic_weight,
+    )
     length_flags = analyze_length_parity(correct_answer, distractors)
     lex_sims = compute_lexical_similarity(correct_answer, distractors)
 
     user_prompt = build_user_prompt(question, correct_answer, distractors, top_chunks)
     result = _call_gemini_json(user_prompt, system_instruction=SYSTEM_INSTRUCTION)
+
     if isinstance(result, list):
         result = result[0] if result and isinstance(result[0], dict) else {}
     if not isinstance(result, dict):
@@ -280,10 +396,12 @@ def prescreen_batch_mcqs(
             "length_flag_count": sum(1 for f in len_flags if f),
         })
     return screened
+
+
 def verify_batch_group(
     items_group: list[dict], chunks: list[dict], top_k: int = DEFAULT_TOP_K
 ) -> list[dict]:
-    """Verify up to 20 MCQs in a single Gemini API call for 10x+ faster batch audits."""
+    """Verify up to 20 MCQs in a single Gemini API call for fast batch audits."""
     payload_items = []
     per_item_meta = []
     for idx, item in enumerate(items_group):

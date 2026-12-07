@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -9,6 +10,7 @@ from verifier import (
     compute_lexical_similarity,
     extract_pdf_chunks,
     prescreen_batch_mcqs,
+    retrieve_hybrid_chunks,
     retrieve_top_chunks,
 )
 
@@ -45,6 +47,26 @@ def test_retrieve_top_chunks_ranks_relevant_passage_first():
 
 def test_retrieve_top_chunks_handles_empty_input():
     assert retrieve_top_chunks("Queue", [], top_k=3) == []
+
+
+def test_retrieve_hybrid_chunks_combines_semantic_and_tfidf():
+    chunks = [
+        {"page": 1, "text": "Stacks use LIFO order."},
+        {"page": 2, "text": "Queues use FIFO order."},
+    ]
+    chunk_embs = np.array([[0.1, 0.9], [0.95, 0.05]], dtype=np.float32)
+    query_emb = np.array([1.0, 0.0], dtype=np.float32)
+
+    top = retrieve_hybrid_chunks(
+        "first in first out data structure",
+        chunks,
+        top_k=2,
+        chunk_embeddings=chunk_embs,
+        query_embedding=query_emb,
+        semantic_weight=0.7,
+    )
+    assert top[0]["page"] == 2
+    assert top[0]["semantic_score"] > top[1]["semantic_score"]
 
 
 def test_analyze_length_parity_flags_giveaways():
